@@ -10,19 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `AMQP::Client#connect_timeout` (default 60 seconds) limits the TCP connect, the TLS handshake and the WebSocket upgrade
+- `Connection::ClosedException#client_initiated?` and `Channel::ClosedException#client_initiated?`, true when the client closed the connection or channel itself
+
+### Changed
+
+- Calls on a closed connection or channel raise `Connection::ClosedException` or `Channel::ClosedException`, whoever closed it. Before, calls after a lost connection or a close by the client were silently dropped, and calls waiting for a reply could hang or raise `Error("BUG: ...")`. A blocking `basic_consume` still returns when the client closes its channel or connection
+- Publishes, acks, nacks and rejects are flushed by a fiber per connection, so those written in a row, by one fiber or several, go to the socket in one write instead of one each. They are sent once the writing fiber yields or the write buffer fills, so close the connection before the program exits. A failed flush of them is reported through `on_disconnect`, not raised by the call that wrote the frame. Other calls flush their frame before they return, as before. [#96](https://github.com/cloudamqp/amqp-client.cr/pull/96)
+- Requires amq-protocol 1.4.0, and uses its `?` getters for boolean frame fields instead of the deprecated ones
 
 ### Fixed
 
+- `basic_consume` on a connection or channel that was already closed waited forever for a `ConsumeOk`
+- `wait_for_confirms` returned `true` after a close with publishes still unconfirmed, and raised `::Channel::ClosedError` if it was waiting when the channel closed
+- `on_disconnect` was called after `Connection#close(no_wait: true)`
 - `wait_for_confirms` returns false when a publish was nacked
 - Crash when closing a TLS connection while other threads write to it
 - `connect` no longer waits forever when the peer accepts the TCP connection but never answers the TLS handshake or the WebSocket upgrade [#90](https://github.com/cloudamqp/amqp-client.cr/issues/90)
 - WebSocket connections now use the TCP settings (`TCPConfig`) and buffer size, like the other connections
 - With `heartbeat` set, the client sends heartbeats when idle and closes the connection when the server sends nothing for 2 × `heartbeat` seconds. Before, a half-open connection could block a publish for about 15 minutes [#89](https://github.com/cloudamqp/amqp-client.cr/pull/89)
-
-### Changed
-
-- Publishes, acks, nacks and rejects are flushed by a fiber per connection, so those written in a row, by one fiber or several, go to the socket in one write instead of one each. They are sent once the writing fiber yields or the write buffer fills, so close the connection before the program exits. A failed flush of them is reported through `on_disconnect`, not raised by the call that wrote the frame. Other calls flush their frame before they return, as before. [#96](https://github.com/cloudamqp/amqp-client.cr/pull/96)
-- Requires amq-protocol 1.4.0, and uses its `?` getters for boolean frame fields instead of the deprecated ones
 
 ## [1.5.0] - 2026-11-17
 
