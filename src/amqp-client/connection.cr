@@ -415,7 +415,7 @@ class AMQP::Client
         when "PLAIN"    then plain_response
         else                 raise Error.new("Unsupported authentication mechanism: #{auth_mechanism.inspect}")
         end
-      io.write_bytes(Frame::Connection::StartOk.new(props, auth_mechanism, response, ""),
+      io.write_bytes(Frame::Connection::StartOk.new(props, auth_mechanism, response, "en_US"),
         IO::ByteFormat::NetworkEndian)
       io.flush
     end
