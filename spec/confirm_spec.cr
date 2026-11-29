@@ -1,5 +1,8 @@
 require "./spec_helper"
 
+# A queue that nacks every publish while it holds a message
+private REJECT_WHEN_FULL = AMQP::Client::Arguments.new({"x-max-length" => 1, "x-overflow" => "reject-publish"})
+
 describe "publisher confirms" do
   it "calls a confirm block that publishes on the same channel" do
     with_channel do |ch|
@@ -18,6 +21,27 @@ describe "publisher confirms" do
       end
       within(5.seconds, "wait_for_confirms") { ch.wait_for_confirms }
       q.message_count.should eq 2
+    end
+  end
+
+  it "returns false from wait_for_confirms when a publish was nacked" do
+    with_channel do |ch|
+      q = ch.queue("", durable: false, exclusive: true, args: REJECT_WHEN_FULL)
+      ch.confirm_select
+      3.times { ch.basic_publish("", "", q.name) }
+      within(5.seconds, "wait_for_confirms") { ch.wait_for_confirms.should be_false }
+    end
+  end
+
+  it "returns false from wait_for_confirms when the last confirm is a nack" do
+    with_channel do |ch|
+      q = ch.queue("", durable: false, exclusive: true, args: REJECT_WHEN_FULL)
+      ch.confirm_select
+      ch.basic_publish("", "", q.name)
+      within(5.seconds, "wait_for_confirms") { ch.wait_for_confirms.should be_true }
+      ch.basic_publish("", "", q.name)
+      within(5.seconds, "wait_for_confirms") { ch.wait_for_confirms.should be_false }
+      ch.wait_for_confirms.should be_true
     end
   end
 

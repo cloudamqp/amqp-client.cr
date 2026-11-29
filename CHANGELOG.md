@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `wait_for_confirms` returns false when a publish was nacked
 - Crash when closing a TLS connection while other threads write to it
 
 ## [1.5.0] - 2026-11-17
