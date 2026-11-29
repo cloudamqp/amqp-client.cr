@@ -72,6 +72,26 @@ private def fake_amqp_server_that_closes(done : ::Channel(Nil)) : Int32
 end
 
 describe AMQP::Client::Connection do
+  it "selects the en_US locale in StartOk" do
+    server = TCPServer.new("127.0.0.1", 0)
+    start_ok = ::Channel(AMQ::Protocol::Frame).new(1)
+    spawn(name: "fake-amqp-server") do
+      sock = server.accept
+      sock.read_fully(Bytes.new(8))
+      sock.write_bytes(AMQ::Protocol::Frame::Connection::Start.new, IO::ByteFormat::NetworkEndian)
+      sock.flush
+      AMQ::Protocol::Stream.new(sock).next_frame { |f| start_ok.send f }
+    ensure
+      sock.try &.close
+      server.close
+    end
+
+    expect_raises(AMQP::Client::Error) do
+      AMQP::Client.new(host: "127.0.0.1", port: server.local_address.port).connect
+    end
+    start_ok.receive.as(AMQ::Protocol::Frame::Connection::StartOk).locale.should eq "en_US"
+  end
+
   describe "network-level disconnect" do
     it "invokes on_disconnect with the exception when read_loop sees IO::Error" do
       done = ::Channel(Nil).new
