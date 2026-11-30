@@ -142,14 +142,14 @@ describe AMQP::Client::Connection do
       stop.try &.close
     end
 
-    it "raises the write error from a call that waits for a reply" do
+    it "raises ClosedException from a call whose flush fails" do
       stop = ::Channel(Nil).new
       port = fake_amqp_server { |_sock| stop.receive? }
 
       conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
       conn.on_disconnect { }
       conn.@io.as(TCPSocket).close_write
-      expect_raises(IO::Error) { conn.channel }
+      expect_raises(AMQP::Client::Connection::ClosedException, /Connection lost/) { conn.channel }
     ensure
       stop.try &.close
     end
