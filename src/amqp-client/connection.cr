@@ -246,8 +246,7 @@ class AMQP::Client
     def write(frame : Frame)
       @write_lock.synchronize do
         unsafe_write(frame)
-        @io.flush
-        @wrote.set(true)
+        flush
       end
     end
 
@@ -323,12 +322,19 @@ class AMQP::Client
     def with_lock(flush = true, & : self -> _)
       @write_lock.synchronize do
         yield self
-        if flush
-          @io.flush
-          # Buffered frames are not sent, so they must not stop a heartbeat
-          @wrote.set(true)
-        end
+        self.flush if flush
       end
+    end
+
+    # Call with @write_lock held. The read loop reports the lost connection
+    private def flush : Nil
+      @io.flush
+      # Buffered frames are not sent, so only a flush stops a heartbeat
+      @wrote.set(true)
+    rescue ex : IO::Error | OpenSSL::Error
+      reason = lost(ex)
+      @io.close rescue nil
+      raise reason.dup
     end
 
     @flush_pending = Atomic(Bool).new(false)
