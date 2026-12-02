@@ -251,7 +251,9 @@ class AMQP::Client
     # Waits while the server has paused the channel with channel.flow.
     # Returns when flow is resumed or when the channel is closed.
     private def wait_for_flow : Nil
-      @flow_paused.get.try &.receive?
+      # Acquire pairs with the release of the compare-and-set in
+      # process_flow, so the ::Channel is fully built before we use it
+      @flow_paused.get(:acquire).try &.receive?
     end
 
     # Publish a *bytes* message, to an *exchange* with *routing_key*
