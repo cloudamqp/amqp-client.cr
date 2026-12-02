@@ -71,6 +71,29 @@ private def fake_amqp_server_that_closes(done : ::Channel(Nil)) : Int32
   end
 end
 
+# A message body that has the connection closed, by another fiber, while it is read
+private class ClosingBody < IO
+  def initialize(@conn : AMQP::Client::Connection)
+    @closing = false
+  end
+
+  def read(slice : Bytes) : Int32
+    unless @closing
+      @closing = true
+      conn = @conn
+      spawn { conn.close(no_wait: true) }
+      until conn.close_reason
+        Fiber.yield
+      end
+    end
+    slice.size
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("read only")
+  end
+end
+
 describe AMQP::Client::Connection do
   describe "network-level disconnect" do
     it "invokes on_disconnect with the exception when read_loop sees IO::Error" do
@@ -152,6 +175,31 @@ describe AMQP::Client::Connection do
       expect_raises(AMQP::Client::Connection::ClosedException, /Connection lost/) { conn.channel }
     ensure
       stop.try &.close
+    end
+
+    it "finishes a publish that the connection is closed during" do
+      frames = ::Channel(Array(String)).new(1)
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock, frame_max: 131_072_u32)
+        stream.next_frame # Channel.Open
+        sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(1_u16), IO::ByteFormat::NetworkEndian)
+        sock.flush
+        seen = [] of String
+        until seen.last? == "Close"
+          seen << stream.next_frame.class.name.split("::").last
+        end
+        frames.send seen
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      ch = conn.channel
+      ch.basic_publish(ClosingBody.new(conn), 200_000, "", "q")
+      select
+      when seen = frames.receive
+        seen.should eq %w[Publish Header BytesBody BytesBody Close]
+      when timeout(2.seconds)
+        fail "no Close within 2s"
+      end
     end
 
     it "replies CloseOk when the server closes the connection" do

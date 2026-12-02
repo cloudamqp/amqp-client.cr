@@ -244,44 +244,36 @@ class AMQP::Client
 
     # :nodoc:
     def write(frame : Frame)
-      @write_lock.synchronize do
-        unsafe_write(frame)
-        flush
-      end
+      with_lock &.unsafe_write(frame)
     end
 
     # :nodoc:
     # For frames written at a high rate, such as acks. They are flushed
     # by the flush loop, together with the frames written after them.
     def write_coalesced(frame : Frame)
-      @write_lock.synchronize do
-        unsafe_write(frame)
-      end
+      with_lock(flush: false, &.unsafe_write(frame))
       schedule_flush
     end
 
     # :nodoc:
-    def unsafe_write(frame : Frame)
-      raise_if_closed
-      write_bytes frame
-    end
-
-    # The close reason is set before the Close or CloseOk frame is written,
-    # so that no other call writes after it, so this skips the closed check
-    private def write_close_frame(frame : Frame) : Nil
-      @write_lock.synchronize do
-        write_bytes frame
-        @io.flush
-      end
-    end
-
-    private def write_bytes(frame : Frame) : Nil
+    # Call from `#with_lock`, which checks that the connection is open. Not
+    # checked per frame, as a close must not cut a message short
+    def unsafe_write(frame : Frame) : Nil
       begin
         @io.write_bytes frame, ::IO::ByteFormat::NetworkEndian
       rescue ex
         raise Error.new(cause: ex)
       end
       Log.debug { "sent #{frame.inspect}" }
+    end
+
+    # The close reason is set before the Close or CloseOk frame is written,
+    # so that no other call writes after it, so this skips the closed check
+    private def write_close_frame(frame : Frame) : Nil
+      @write_lock.synchronize do
+        unsafe_write frame
+        @io.flush
+      end
     end
 
     # Why the connection closed: the server closed it, the client closed it,
@@ -321,6 +313,7 @@ class AMQP::Client
     # :nodoc:
     def with_lock(flush = true, & : self -> _)
       @write_lock.synchronize do
+        raise_if_closed
         yield self
         self.flush if flush
       end
