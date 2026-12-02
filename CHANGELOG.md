@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `AMQP::Client#connect_timeout` (default 60 seconds) limits the TCP connect, the TLS handshake and the WebSocket upgrade
 
+### Changed
+
+- `basic_publish` waits while the server has paused the channel with `channel.flow`
+
 ### Fixed
 
 - `wait_for_confirms` returns false when a publish was nacked

@@ -16,7 +16,9 @@ class AMQP::Client
     getter id # Channel ID
     @prefetch_count = 0u16
     @confirm_mode = false
-    @server_flow = true
+    # Set while the server has paused the channel with channel.flow,
+    # closed (and cleared) to wake the publishers waiting on it
+    @flow_paused = Atomic(::Channel(Nil)?).new(nil)
     @closed = false
 
     # :nodoc:
@@ -83,6 +85,7 @@ class AMQP::Client
     # :nodoc:
     def cleanup
       @closed = true
+      @flow_paused.swap(nil).try &.close
       callbacks, waiters = @confirm_lock.synchronize do
         cbs = @unconfirmed_publishes.compact_map { |(_, cb)| cb }
         @unconfirmed_publishes.clear
@@ -234,8 +237,21 @@ class AMQP::Client
     end
 
     private def process_flow(active : Bool)
-      @server_flow = active
+      Log.info { "Channel #{@id} flow #{active ? "resumed" : "paused"} by server" }
+      if active
+        @flow_paused.swap(nil).try &.close
+      else
+        # Compare-and-set rather than swap, as a repeated Flow(false) must
+        # not orphan the channel that publishers are already waiting on
+        @flow_paused.compare_and_set(nil, ::Channel(Nil).new)
+      end
       write Frame::Channel::FlowOk.new(@id, active)
+    end
+
+    # Waits while the server has paused the channel with channel.flow.
+    # Returns when flow is resumed or when the channel is closed.
+    private def wait_for_flow : Nil
+      @flow_paused.get.try &.receive?
     end
 
     # Publish a *bytes* message, to an *exchange* with *routing_key*
@@ -283,10 +299,17 @@ class AMQP::Client
     end
 
     # Publish a message with a set *bytesize*, to an *exchange* with *routing_key*
+    #
+    # Blocks while the server has paused the channel with `channel.flow`,
+    # until flow is resumed or the channel is closed.
     def basic_publish(body : IO | Bytes, bytesize : Int, exchange : String, routing_key = "",
                       mandatory = false, immediate = false, props properties = Properties.new,
                       blk : Proc(Bool, Nil)? = nil) : UInt64
       raise_if_closed
+      # Outside of the write lock, as the read loop has to write FlowOk,
+      # heartbeats and CloseOk while we wait
+      wait_for_flow
+      raise_if_closed # woken by a close rather than by a resume
 
       msgid = 0_u64
       @connection.with_lock(flush: false) do |c|
