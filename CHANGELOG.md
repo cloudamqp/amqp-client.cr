@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `connect` no longer waits forever when the peer accepts the TCP connection but never answers the TLS handshake or the WebSocket upgrade [#90](https://github.com/cloudamqp/amqp-client.cr/issues/90)
 - WebSocket connections now use the TCP settings (`TCPConfig`) and buffer size, like the other connections
 
+### Changed
+
+- Publishes, acks, nacks and rejects are flushed by a fiber per connection, so those written in a row, by one fiber or several, go to the socket in one write instead of one each. They are sent once the writing fiber yields or the write buffer fills, so close the connection before the program exits. A failed flush of them is reported through `on_disconnect`, not raised by the call that wrote the frame. Other calls flush their frame before they return, as before. [#96](https://github.com/cloudamqp/amqp-client.cr/pull/96)
+
 ## [1.5.0] - 2026-11-17
 
 ### Changed
