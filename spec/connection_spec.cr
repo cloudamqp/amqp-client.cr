@@ -199,6 +199,27 @@ describe AMQP::Client::Connection do
       expect_raises(AMQP::Client::Connection::ClosedException, /Invalid frame type 9/) { conn.channel }
     end
 
+    it "closes the connection on a frame larger than the negotiated frame_max" do
+      listening = ::Channel(Nil).new
+      port = fake_amqp_server do |sock|
+        listening.receive
+        sock.write Bytes[1, 0, 0, 0x7f, 0xff, 0xff, 0xff]
+        sock.flush
+        sock.gets
+      end
+
+      disconnected = ::Channel(Exception).new(1)
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.on_disconnect { |ex| disconnected.send ex }
+      listening.send nil
+      select
+      when ex = disconnected.receive
+        ex.should be_a AMQ::Protocol::Error::FrameSizeError
+      when timeout(2.seconds)
+        fail "no on_disconnect within 2s"
+      end
+    end
+
     it "finishes a publish that the connection is closed during" do
       frames = ::Channel(Array(String)).new(1)
       port = fake_amqp_server do |sock|
