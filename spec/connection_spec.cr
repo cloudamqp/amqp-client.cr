@@ -177,6 +177,28 @@ describe AMQP::Client::Connection do
       stop.try &.close
     end
 
+    it "calls on_disconnect when a frame from the server can't be decoded" do
+      listening = ::Channel(Nil).new
+      port = fake_amqp_server do |sock|
+        listening.receive
+        sock.write Bytes[9, 0, 0, 0, 0, 0, 0, 206]
+        sock.flush
+        sock.gets
+      end
+
+      disconnected = ::Channel(Exception).new(1)
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.on_disconnect { |ex| disconnected.send ex }
+      listening.send nil
+      select
+      when ex = disconnected.receive
+        ex.should be_a AMQ::Protocol::Error::FrameDecode
+      when timeout(2.seconds)
+        fail "no on_disconnect within 2s"
+      end
+      expect_raises(AMQP::Client::Connection::ClosedException, /Invalid frame type 9/) { conn.channel }
+    end
+
     it "finishes a publish that the connection is closed during" do
       frames = ::Channel(Array(String)).new(1)
       port = fake_amqp_server do |sock|
