@@ -13,10 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `basic_publish` waits while the server has paused the channel with `channel.flow`
+- `basic_publish` waits while the server has paused the channel with `channel.flow`, except when called from a confirm callback, which runs on the connection's read loop
 
 ### Fixed
 
+- `basic_publish` raises `ClosedException` after the client closed the channel or the connection, or the connection was lost, instead of publishing on a closed channel or silently dropping the message
 - `wait_for_confirms` returns false when a publish was nacked
 - Crash when closing a TLS connection while other threads write to it
 - `connect` no longer waits forever when the peer accepts the TCP connection but never answers the TLS handshake or the WebSocket upgrade [#90](https://github.com/cloudamqp/amqp-client.cr/issues/90)
