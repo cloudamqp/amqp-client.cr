@@ -137,12 +137,12 @@ class AMQP::Client
         end
       rescue ex : IO::Error | OpenSSL::Error
         shutdown_socket
-        notify_disconnected(ex)
+        ex = heartbeat_timeout(ex) if ex.is_a?(IO::TimeoutError)
+        notify_disconnected lost(ex)
         break
       rescue ex
         shutdown_socket
-        close_with ClosedException.new("Connection closed: #{ex.message}", ex)
-        Log.error(exception: ex) { "read_loop exception: #{ex.inspect}" }
+        notify_disconnected close_with(ClosedException.new("Connection closed: #{ex.message}", ex))
         break
       end
     ensure
@@ -158,14 +158,13 @@ class AMQP::Client
       end
     end
 
-    private def notify_disconnected(ex : Exception)
-      if ex.is_a?(IO::TimeoutError)
-        msg = "No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)"
-        ex = IO::TimeoutError.new(msg, ex)
-      end
-      reason = lost(ex)
+    private def heartbeat_timeout(ex : IO::TimeoutError) : IO::TimeoutError
+      IO::TimeoutError.new("No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)", ex)
+    end
+
+    private def notify_disconnected(reason : ClosedException)
       return if reason.client_initiated?
-      ex = reason.cause || ex
+      ex = reason.cause || reason
       if on_disconnect = @on_disconnect
         begin
           on_disconnect.call(ex)
