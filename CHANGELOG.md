@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Crash when closing a TLS connection while other threads write to it
 - `connect` no longer waits forever when the peer accepts the TCP connection but never answers the TLS handshake or the WebSocket upgrade [#90](https://github.com/cloudamqp/amqp-client.cr/issues/90)
 - WebSocket connections now use the TCP settings (`TCPConfig`) and buffer size, like the other connections
+- With `heartbeat` set, the client sends heartbeats when idle and closes the connection when the server sends nothing for 2 × `heartbeat` seconds. Before, a half-open connection could block a publish for about 15 minutes [#89](https://github.com/cloudamqp/amqp-client.cr/pull/89)
 
 ### Changed
 

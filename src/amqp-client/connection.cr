@@ -19,8 +19,10 @@ class AMQP::Client
     getter? blocked = false
 
     protected def initialize(@io : UNIXSocket | TCPSocket | OpenSSL::SSL::Socket::Client | WebSocketIO,
+                             @socket : Socket?,
                              @channel_max : UInt16, @frame_max : UInt32, @heartbeat : UInt16)
       spawn read_loop, name: "AMQP::Client#read_loop"
+      spawn heartbeat_loop, name: "AMQP::Client#heartbeat_loop" if @heartbeat.positive?
       spawn flush_loop, name: "AMQP::Client#flush_loop"
     end
 
@@ -130,15 +132,17 @@ class AMQP::Client
           when Frame::Connection::UpdateSecretOk
             @update_secret_ok.send nil
           when Frame::Heartbeat
-            write f
+            # Any frame resets the read timeout, heartbeat_loop sends our heartbeats
           else
             process_channel_frame(f)
           end
         end
       rescue ex : IO::Error | OpenSSL::Error
+        shutdown_socket
         notify_disconnected(ex)
         break
       rescue ex
+        shutdown_socket
         Log.error(exception: ex) { "read_loop exception: #{ex.inspect}" }
         break
       end
@@ -146,6 +150,7 @@ class AMQP::Client
       @closed = true
       close_io
       @flush_signal.close
+      @heartbeat_stop.close
       @reply_frames.close
       @update_secret_ok.close
       @channels_lock.synchronize do
@@ -156,6 +161,10 @@ class AMQP::Client
 
     private def notify_disconnected(ex : Exception)
       ex = @flush_error || ex
+      if ex.is_a?(IO::TimeoutError)
+        msg = "No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)"
+        ex = IO::TimeoutError.new(msg, ex)
+      end
       if on_disconnect = @on_disconnect
         begin
           on_disconnect.call(ex)
@@ -208,13 +217,35 @@ class AMQP::Client
       end
     end
 
+    # Sends a heartbeat each `heartbeat / 2` seconds in which no other frame was written
+    private def heartbeat_loop
+      interval = @heartbeat.seconds / 2
+      loop do
+        select
+        when @heartbeat_stop.receive? then break
+        when timeout(interval)
+        end
+        next if @wrote.swap(false)
+        write Frame::Heartbeat.new
+        # Our own heartbeat must not skip the next one
+        @wrote.set(false)
+      end
+    rescue ex : Error | IO::Error | OpenSSL::Error
+      # read_loop reports the broken connection
+      Log.debug(exception: ex) { "Could not send heartbeat" }
+    end
+
+    @heartbeat_stop = ::Channel(Nil).new
     @write_lock = Mutex.new
+    # Atomic because writers and heartbeat_loop can run on different threads
+    @wrote = Atomic(Bool).new(false)
 
     # :nodoc:
     def write(frame : Frame)
       @write_lock.synchronize do
         unsafe_write(frame)
         @io.flush
+        @wrote.set(true)
       end
     end
 
@@ -249,7 +280,11 @@ class AMQP::Client
     def with_lock(flush = true, & : self -> _)
       @write_lock.synchronize do
         yield self
-        @io.flush if flush
+        if flush
+          @io.flush
+          # Buffered frames are not sent, so they must not stop a heartbeat
+          @wrote.set(true)
+        end
       end
     end
 
@@ -270,7 +305,9 @@ class AMQP::Client
         # Cleared before flushing, so a write during the flush signals again
         @flush_pending.set(false)
         @write_lock.synchronize do
-          @io.flush unless @closed
+          next if @closed
+          @io.flush
+          @wrote.set(true)
         end
       end
     rescue ex
@@ -279,10 +316,21 @@ class AMQP::Client
       close_io # the read loop then reports @flush_error
     end
 
+    # Makes a write that waits on a full send buffer raise. It holds the
+    # write lock, so this is called without it. Only for a broken connection,
+    # as TLS can't send its close_notify afterwards
+    private def shutdown_socket : Nil
+      @socket.try &.close_write rescue nil
+    end
+
     # Under the write lock, as the read loop and `#close` can both close the
     # socket, on different threads, while frames are written
     private def close_io : Nil
-      @write_lock.synchronize { @io.close rescue nil }
+      @write_lock.synchronize do
+        @io.close rescue nil
+        # WebSocketIO#close raises before it closes the socket if its close frame can't be sent
+        @socket.try &.close rescue nil
+      end
     end
 
     # Close the connection the server.
@@ -305,6 +353,7 @@ class AMQP::Client
     ensure
       @closed = true
       @flush_signal.close
+      @heartbeat_stop.close
       @reply_frames.close
       close_io
       @channels.each_value &.cleanup
@@ -314,13 +363,16 @@ class AMQP::Client
     # Connection negotiation
     def self.start(io : UNIXSocket | TCPSocket | OpenSSL::SSL::Socket::Client | WebSocketIO,
                    user, password, vhost, channel_max, frame_max, heartbeat, connection_information,
-                   name = File.basename(PROGRAM_NAME), auth_mechanism = "PLAIN")
+                   name = File.basename(PROGRAM_NAME), auth_mechanism = "PLAIN",
+                   socket : Socket? = io.as?(Socket))
       io.read_timeout = 60.seconds
       connection_information.name ||= name
       start(io, user, password, connection_information, auth_mechanism)
       channel_max, frame_max, heartbeat = tune(io, channel_max, frame_max, heartbeat)
       open(io, vhost)
-      new(io, channel_max, frame_max, heartbeat)
+      # The server sends a frame at least every heartbeat, so 2 missed heartbeats is a dead peer
+      io.read_timeout = heartbeat.zero? ? nil : heartbeat.seconds * 2
+      new(io, socket, channel_max, frame_max, heartbeat)
     rescue ex
       case ex
       when IO::EOFError
@@ -329,9 +381,8 @@ class AMQP::Client
         io.write_bytes(Frame::Connection::CloseOk.new, IO::ByteFormat::NetworkEndian) rescue nil
       end
       io.close rescue nil
+      socket.try &.close rescue nil
       raise ex
-    ensure
-      io.read_timeout = nil
     end
 
     private def self.start(io, user, password, connection_information, auth_mechanism = "PLAIN")

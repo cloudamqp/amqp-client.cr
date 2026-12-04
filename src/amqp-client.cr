@@ -153,12 +153,13 @@ class AMQP::Client
       socket = connect_unix
       Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism)
     elsif @websocket
-      io = WebSocketIO.new(connect_websocket)
-      Connection.start(io, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism)
+      tcp_socket = connect_tcp
+      io = WebSocketIO.new(connect_websocket(tcp_socket))
+      Connection.start(io, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism, tcp_socket)
     elsif ctx = @tls.as? OpenSSL::SSL::Context::Client
       tcp_socket = connect_tcp
       socket = with_handshake_timeout(tcp_socket) { connect_tls(tcp_socket, ctx) }
-      Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism)
+      Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism, tcp_socket)
     else
       socket = connect_tcp
       Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism)
@@ -201,10 +202,9 @@ class AMQP::Client
     raise ex
   end
 
-  # Opens the TCP (and TLS) connection and does the WebSocket upgrade on it,
-  # so that the TCP settings and `connect_timeout` apply to WebSocket connections too
-  private def connect_websocket : ::HTTP::WebSocket
-    tcp_socket = connect_tcp
+  # Does the TLS handshake and the WebSocket upgrade on *tcp_socket*, so that
+  # the TCP settings and `connect_timeout` apply to WebSocket connections too
+  private def connect_websocket(tcp_socket : TCPSocket) : ::HTTP::WebSocket
     with_handshake_timeout(tcp_socket) do
       socket = (ctx = @tls) ? connect_tls(tcp_socket, ctx) : tcp_socket
       begin
@@ -218,8 +218,9 @@ class AMQP::Client
 
   private def upgrade_to_websocket(socket : IO) : ::HTTP::WebSocket
     key = Base64.strict_encode(Random::Secure.random_bytes(16))
+    host = @host.includes?(':') ? "[#{@host}]" : @host
     headers = ::HTTP::Headers{
-      "Host"                   => "#{@host}:#{@port}",
+      "Host"                   => "#{host}:#{@port}",
       "Connection"             => "Upgrade",
       "Upgrade"                => "websocket",
       "Sec-WebSocket-Version"  => ::HTTP::WebSocket::Protocol::VERSION,
