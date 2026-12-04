@@ -105,7 +105,19 @@ class AMQP::Client
       @on_unblocked = blk
     end
 
+    # Set by the read loop itself, so it always sees its own fiber, while a
+    # stale nil elsewhere still compares unequal
+    @read_loop_fiber : Fiber? = nil
+
+    # :nodoc:
+    # Whether the caller runs on the read loop, as callbacks such as the
+    # confirm callbacks do, and so mustn't wait for frames the loop reads
+    def read_loop_fiber? : Bool
+      Fiber.current.same?(@read_loop_fiber)
+    end
+
     private def read_loop
+      @read_loop_fiber = Fiber.current
       io = @io
       loop do
         Frame.from_io(io) do |f|

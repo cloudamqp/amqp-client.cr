@@ -16,7 +16,9 @@ class AMQP::Client
     getter id # Channel ID
     @prefetch_count = 0u16
     @confirm_mode = false
-    @server_flow = true
+    # Set while the server has paused the channel with channel.flow,
+    # closed (and cleared) to wake the publishers waiting on it
+    @flow_paused = Atomic(::Channel(Nil)?).new(nil)
     @closed = false
 
     # :nodoc:
@@ -83,6 +85,7 @@ class AMQP::Client
     # :nodoc:
     def cleanup
       @closed = true
+      @flow_paused.swap(nil).try &.close
       callbacks, waiters = @confirm_lock.synchronize do
         cbs = @unconfirmed_publishes.compact_map { |(_, cb)| cb }
         @unconfirmed_publishes.clear
@@ -234,8 +237,29 @@ class AMQP::Client
     end
 
     private def process_flow(active : Bool)
-      @server_flow = active
-      write Frame::Channel::FlowOk.new(@id, active)
+      Log.info { "Channel #{@id} flow #{active ? "resumed" : "paused"} by server" }
+      if active
+        @flow_paused.swap(nil).try &.close
+        write Frame::Channel::FlowOk.new(@id, true)
+      else
+        raise_if_closed
+        # Paused and acked under the write lock, which basic_publish checks
+        # the pause under too, so that no publish is written after FlowOk
+        @connection.with_lock do |c|
+          # Compare-and-set rather than swap, as a repeated Flow(false) must
+          # not orphan the channel that publishers are already waiting on
+          @flow_paused.compare_and_set(nil, ::Channel(Nil).new)
+          c.unsafe_write Frame::Channel::FlowOk.new(@id, false)
+        end
+      end
+    end
+
+    # Waits while the server has paused the channel with channel.flow.
+    # Returns when flow is resumed or when the channel is closed.
+    private def wait_for_flow : Nil
+      # Acquire pairs with the release of the compare-and-set in
+      # process_flow, so the ::Channel is fully built before we use it
+      @flow_paused.get(:acquire).try &.receive?
     end
 
     # Publish a *bytes* message, to an *exchange* with *routing_key*
@@ -283,43 +307,89 @@ class AMQP::Client
     end
 
     # Publish a message with a set *bytesize*, to an *exchange* with *routing_key*
+    #
+    # Blocks while the server has paused the channel with `channel.flow`,
+    # until flow is resumed or the channel is closed. A publish from a
+    # confirm callback isn't paused, as confirm callbacks run on the
+    # connection's read loop, which must stay free to receive the resume.
     def basic_publish(body : IO | Bytes, bytesize : Int, exchange : String, routing_key = "",
                       mandatory = false, immediate = false, props properties = Properties.new,
                       blk : Proc(Bool, Nil)? = nil) : UInt64
-      raise_if_closed
-
-      msgid = 0_u64
-      @connection.with_lock(flush: false) do |c|
-        if blk && !@confirm_mode
-          c.unsafe_write Frame::Confirm::Select.new(@id, true)
-          @confirm_mode = true
+      raise_if_publish_closed
+      if @connection.read_loop_fiber?
+        Log.debug { "Publishing from the read loop on paused channel #{@id}" } if @flow_paused.get(:relaxed)
+        msgid = 0_u64
+        @connection.with_lock(flush: false) do |c|
+          msgid = unsafe_publish(c, body, bytesize, exchange, routing_key, mandatory, immediate, properties, blk)
         end
-        # Recorded before the publish is written, and under the write lock so
-        # that ids follow the order the server numbers the publishes in, as
-        # the read loop can process the confirm before this fiber resumes
-        if @confirm_mode
-          msgid = @confirm_lock.synchronize do
-            id = @confirm_id &+= 1_u64
-            @unconfirmed_publishes.push({id, blk})
-            id
-          end
-        end
-        c.unsafe_write Frame::Basic::Publish.new(@id, 0_u16, exchange, routing_key, mandatory, immediate)
-        c.unsafe_write Frame::Header.new(@id, 60_u16, 0_u16, bytesize.to_u64, properties)
-        pos = 0_u32
-        body_max = @connection.frame_max - 8
-        until pos == bytesize
-          length = Math.min(body_max, bytesize.to_u32 - pos)
-          case body
-          when Bytes
-            c.unsafe_write Frame::BytesBody.new(@id, length, body[pos.to_i32, length.to_i32])
-          when IO
-            c.unsafe_write Frame::Body.new(@id, length, body)
-          end
-          pos += length
-        end
+      else
+        msgid = publish_when_flowing(body, bytesize, exchange, routing_key, mandatory, immediate, properties, blk)
       end
       @connection.schedule_flush unless @tx
+      msgid
+    end
+
+    private def publish_when_flowing(body, bytesize, exchange, routing_key, mandatory, immediate, properties, blk) : UInt64
+      loop do
+        # Outside of the write lock, as the read loop has to write FlowOk,
+        # heartbeats and CloseOk while we wait
+        wait_for_flow
+        raise_if_publish_closed # woken by a close rather than by a resume
+        msgid = nil
+        @connection.with_lock(flush: false) do |c|
+          # Checked again under the write lock, which process_flow pauses
+          # and writes FlowOk under, so a pause that came after the wait
+          # stops us here. Relaxed, as the lock orders it.
+          next if @flow_paused.get(:relaxed)
+          msgid = unsafe_publish(c, body, bytesize, exchange, routing_key, mandatory, immediate, properties, blk)
+        end
+        return msgid if msgid
+      end
+    end
+
+    # Raises if the channel or the connection is closed, also when closed by
+    # the client or by a network failure, which `raise_if_closed` doesn't,
+    # as a publish then would be lost, or close the connection with a
+    # CHANNEL_ERROR when published on a channel the client closed
+    private def raise_if_publish_closed : Nil
+      raise_if_closed
+      # The connection first, as closing it closes its channels too
+      raise Connection::ClosedException.new("Connection closed", nil) if @connection.closed?
+      raise ClosedException.new(nil) if @closed
+    end
+
+    # Writes a publish, the caller must hold the connection's write lock
+    private def unsafe_publish(c : Connection, body : IO | Bytes, bytesize : Int, exchange : String, routing_key : String,
+                               mandatory : Bool, immediate : Bool, properties : Properties, blk : Proc(Bool, Nil)?) : UInt64
+      msgid = 0_u64
+      if blk && !@confirm_mode
+        c.unsafe_write Frame::Confirm::Select.new(@id, true)
+        @confirm_mode = true
+      end
+      # Recorded before the publish is written, and under the write lock so
+      # that ids follow the order the server numbers the publishes in, as
+      # the read loop can process the confirm before this fiber resumes
+      if @confirm_mode
+        msgid = @confirm_lock.synchronize do
+          id = @confirm_id &+= 1_u64
+          @unconfirmed_publishes.push({id, blk})
+          id
+        end
+      end
+      c.unsafe_write Frame::Basic::Publish.new(@id, 0_u16, exchange, routing_key, mandatory, immediate)
+      c.unsafe_write Frame::Header.new(@id, 60_u16, 0_u16, bytesize.to_u64, properties)
+      pos = 0_u32
+      body_max = @connection.frame_max - 8
+      until pos == bytesize
+        length = Math.min(body_max, bytesize.to_u32 - pos)
+        case body
+        when Bytes
+          c.unsafe_write Frame::BytesBody.new(@id, length, body[pos.to_i32, length.to_i32])
+        when IO
+          c.unsafe_write Frame::Body.new(@id, length, body)
+        end
+        pos += length
+      end
       msgid
     end
 
