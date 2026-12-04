@@ -83,9 +83,9 @@ class AMQP::Client
 
     @on_disconnect : Proc(Exception, Nil)?
 
-    # Callback called when the `Connection` is lost at the network layer.
-    # This occurs when the read loop gets an `IO::Error` or an `OpenSSL::Error`
-    # without an AMQP `Connection.Close` frame before the error.
+    # Callback called when the `Connection` is lost without an AMQP
+    # `Connection.Close` frame from the server: the read loop got an
+    # `IO::Error` or an `OpenSSL::Error`, or a frame that it could not read.
     def on_disconnect(&blk : Exception ->)
       @on_disconnect = blk
     end
@@ -417,7 +417,7 @@ class AMQP::Client
       stream = AMQ::Protocol::Stream.new(io, frame_max: frame_max)
       start(stream, user, password, connection_information, auth_mechanism)
       channel_max, frame_max, heartbeat = tune(stream, channel_max, frame_max, heartbeat)
-      open(stream, vhost)
+      open(AMQ::Protocol::Stream.new(io, frame_max: frame_max), vhost)
       # The server sends a frame at least every heartbeat, so 2 missed heartbeats is a dead peer
       io.read_timeout = heartbeat.zero? ? nil : heartbeat.seconds * 2
       new(io, socket, channel_max, frame_max, heartbeat)
