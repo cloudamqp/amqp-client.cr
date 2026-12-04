@@ -138,9 +138,11 @@ class AMQP::Client
           end
         end
       rescue ex : IO::Error | OpenSSL::Error
+        shutdown_socket
         notify_disconnected(ex)
         break
       rescue ex
+        shutdown_socket
         Log.error(exception: ex) { "read_loop exception: #{ex.inspect}" }
         break
       end
@@ -314,12 +316,16 @@ class AMQP::Client
       close_io # the read loop then reports @flush_error
     end
 
-    # The socket is shut down first, without the write lock: a write that
-    # waits on a full send buffer holds the lock, and the shutdown makes it
-    # raise. Closed under the lock, as the read loop and `#close` can both
-    # close the socket, on different threads, while frames are written
-    private def close_io : Nil
+    # Makes a write that waits on a full send buffer raise. It holds the
+    # write lock, so this is called without it. Only for a broken connection,
+    # as TLS can't send its close_notify afterwards
+    private def shutdown_socket : Nil
       @socket.try &.close_write rescue nil
+    end
+
+    # Under the write lock, as the read loop and `#close` can both close the
+    # socket, on different threads, while frames are written
+    private def close_io : Nil
       @write_lock.synchronize do
         @io.close rescue nil
         # WebSocketIO#close raises before it closes the socket if its close frame can't be sent
