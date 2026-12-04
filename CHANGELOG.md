@@ -7,13 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- WebSocket connections now use the same TCP settings as `amqp://` connections: keepalive, `TCP_NODELAY`, buffer sizes and the 60 s connect timeout [#89](https://github.com/cloudamqp/amqp-client.cr/pull/89)
+- `AMQP::Client#connect_timeout` (default 60 seconds) limits the TCP connect, the TLS handshake and the WebSocket upgrade
 
 ### Fixed
 
-- With `heartbeat` set, the client now sends heartbeats when idle and closes the connection when the server sends nothing for 2 × `heartbeat` seconds. Before, a half-open connection could block a publish for ~15 minutes. [#89](https://github.com/cloudamqp/amqp-client.cr/pull/89)
+- `wait_for_confirms` returns false when a publish was nacked
+- Crash when closing a TLS connection while other threads write to it
+- `connect` no longer waits forever when the peer accepts the TCP connection but never answers the TLS handshake or the WebSocket upgrade [#90](https://github.com/cloudamqp/amqp-client.cr/issues/90)
+- WebSocket connections now use the TCP settings (`TCPConfig`) and buffer size, like the other connections
+- With `heartbeat` set, the client sends heartbeats when idle and closes the connection when the server sends nothing for 2 × `heartbeat` seconds. Before, a half-open connection could block a publish for about 15 minutes [#89](https://github.com/cloudamqp/amqp-client.cr/pull/89)
+
+### Changed
+
+- Publishes, acks, nacks and rejects are flushed by a fiber per connection, so those written in a row, by one fiber or several, go to the socket in one write instead of one each. They are sent once the writing fiber yields or the write buffer fills, so close the connection before the program exits. A failed flush of them is reported through `on_disconnect`, not raised by the call that wrote the frame. Other calls flush their frame before they return, as before. [#96](https://github.com/cloudamqp/amqp-client.cr/pull/96)
 
 ## [1.5.0] - 2026-11-17
 

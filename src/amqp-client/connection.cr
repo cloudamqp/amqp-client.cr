@@ -23,6 +23,7 @@ class AMQP::Client
                              @channel_max : UInt16, @frame_max : UInt32, @heartbeat : UInt16)
       spawn read_loop, name: "AMQP::Client#read_loop"
       spawn heartbeat_loop, name: "AMQP::Client#heartbeat_loop" if @heartbeat.positive?
+      spawn flush_loop, name: "AMQP::Client#flush_loop"
     end
 
     @channels = Hash(UInt16, Channel).new
@@ -146,6 +147,7 @@ class AMQP::Client
     ensure
       @closed = true
       close_io
+      @flush_signal.close
       @reply_frames.close
       @update_secret_ok.close
       @channels_lock.synchronize do
@@ -154,15 +156,8 @@ class AMQP::Client
       end
     end
 
-    private def close_io : Nil
-      # A plain close flushes first, which blocks if the send buffer is full
-      @socket.try &.close_write rescue nil
-      @io.close rescue nil
-      # WebSocketIO#close raises before it closes the socket if its close frame can't be sent
-      @socket.try &.close rescue nil
-    end
-
     private def notify_disconnected(ex : Exception)
+      ex = @flush_error || ex
       if ex.is_a?(IO::TimeoutError)
         msg = "No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)"
         ex = IO::TimeoutError.new(msg, ex)
@@ -249,6 +244,16 @@ class AMQP::Client
     end
 
     # :nodoc:
+    # For frames written at a high rate, such as acks. They are flushed
+    # by the flush loop, together with the frames written after them.
+    def write_coalesced(frame : Frame)
+      @write_lock.synchronize do
+        unsafe_write(frame)
+      end
+      schedule_flush
+    end
+
+    # :nodoc:
     def unsafe_write(frame : Frame)
       if @closed
         if f = @closing_frame
@@ -277,6 +282,47 @@ class AMQP::Client
       end
     end
 
+    @flush_pending = Atomic(Bool).new(false)
+    # Not Channel(Nil), as its receive? returns nil for a signal too
+    @flush_signal = ::Channel(Bool).new(1)
+    @flush_error : Exception?
+
+    # :nodoc:
+    def schedule_flush : Nil
+      return if @flush_pending.swap(true)
+      @flush_signal.send(true)
+    rescue ::Channel::ClosedError
+    end
+
+    private def flush_loop
+      while @flush_signal.receive?
+        # Cleared before flushing, so a write during the flush signals again
+        @flush_pending.set(false)
+        @write_lock.synchronize do
+          next if @closed
+          @io.flush
+          @wrote.set(true)
+        end
+      end
+    rescue ex
+      return if @closed
+      @flush_error = ex
+      close_io # the read loop then reports @flush_error
+    end
+
+    # The socket is shut down first, without the write lock: a write that
+    # waits on a full send buffer holds the lock, and the shutdown makes it
+    # raise. Closed under the lock, as the read loop and `#close` can both
+    # close the socket, on different threads, while frames are written
+    private def close_io : Nil
+      @socket.try &.close_write rescue nil
+      @write_lock.synchronize do
+        @io.close rescue nil
+        # WebSocketIO#close raises before it closes the socket if its close frame can't be sent
+        @socket.try &.close rescue nil
+      end
+    end
+
     # Close the connection the server.
     #
     # The *reason* might be logged by the server
@@ -296,8 +342,9 @@ class AMQP::Client
       Log.info { "Socket already closed, can't send close frame" }
     ensure
       @closed = true
+      @flush_signal.close
       @reply_frames.close
-      @io.close rescue nil
+      close_io
       @channels.each_value &.cleanup
       @channels.clear
     end

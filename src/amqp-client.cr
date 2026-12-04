@@ -3,6 +3,8 @@ require "uri"
 require "socket"
 require "openssl"
 require "log"
+require "base64"
+require "http/client"
 require "./amqp-client/*"
 
 class AMQP::Client
@@ -104,6 +106,10 @@ class AMQP::Client
   end
 
   property host, port, vhost, user, websocket, tcp, buffer_size
+
+  # Time limit for each step of `#connect` before the AMQP handshake:
+  # the TCP connect, the TLS handshake and the WebSocket upgrade
+  property connect_timeout : Time::Span = 60.seconds
   property tls : OpenSSL::SSL::Context::Client?
 
   getter auth_mechanism : String
@@ -147,14 +153,13 @@ class AMQP::Client
       socket = connect_unix
       Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism)
     elsif @websocket
-      tcp = connect_tcp
-      socket = (ctx = @tls) ? connect_tls(tcp, ctx) : tcp
-      io = WebSocketIO.new(websocket_upgrade(socket))
-      Connection.start(io, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism, tcp)
+      tcp_socket = connect_tcp
+      io = WebSocketIO.new(connect_websocket(tcp_socket))
+      Connection.start(io, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism, tcp_socket)
     elsif ctx = @tls.as? OpenSSL::SSL::Context::Client
-      tcp = connect_tcp
-      socket = connect_tls(tcp, ctx)
-      Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism, tcp)
+      tcp_socket = connect_tcp
+      socket = with_handshake_timeout(tcp_socket) { connect_tls(tcp_socket, ctx) }
+      Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism, tcp_socket)
     else
       socket = connect_tcp
       Connection.start(socket, @user, @password, @vhost, @channel_max, @frame_max, @heartbeat, @connection_information, @name, @auth_mechanism)
@@ -175,7 +180,7 @@ class AMQP::Client
   end
 
   private def connect_tcp
-    socket = TCPSocket.new(@host, @port, connect_timeout: 60)
+    socket = TCPSocket.new(@host, @port, connect_timeout: @connect_timeout)
     socket.keepalive = true if @tcp.keepalive_idle.positive?
     socket.tcp_keepalive_idle = @tcp.keepalive_idle if @tcp.keepalive_idle.positive?
     socket.tcp_keepalive_count = @tcp.keepalive_count if @tcp.keepalive_count.positive?
@@ -197,8 +202,21 @@ class AMQP::Client
     raise ex
   end
 
-  # Does the WebSocket handshake on our own socket, so that Connection can shut down the TCP socket
-  private def websocket_upgrade(socket : IO) : ::HTTP::WebSocket
+  # Does the TLS handshake and the WebSocket upgrade on *tcp_socket*, so that
+  # the TCP settings and `connect_timeout` apply to WebSocket connections too
+  private def connect_websocket(tcp_socket : TCPSocket) : ::HTTP::WebSocket
+    with_handshake_timeout(tcp_socket) do
+      socket = (ctx = @tls) ? connect_tls(tcp_socket, ctx) : tcp_socket
+      begin
+        upgrade_to_websocket(socket)
+      rescue ex
+        socket.close rescue nil
+        raise ex
+      end
+    end
+  end
+
+  private def upgrade_to_websocket(socket : IO) : ::HTTP::WebSocket
     key = Base64.strict_encode(Random::Secure.random_bytes(16))
     host = @host.includes?(':') ? "[#{@host}]" : @host
     headers = ::HTTP::Headers{
@@ -213,16 +231,21 @@ class AMQP::Client
     socket.flush
     response = ::HTTP::Client::Response.from_io(socket, ignore_body: true)
     unless response.status.switching_protocols?
-      raise Socket::Error.new("WebSocket handshake denied, HTTP status #{response.status.code}")
+      raise Socket::Error.new("Handshake got denied. Status code was #{response.status.code}.")
     end
-    accept = ::HTTP::WebSocket::Protocol.key_challenge(key)
-    unless response.headers["Sec-WebSocket-Accept"]? == accept
-      raise Socket::Error.new("WebSocket handshake denied, invalid Sec-WebSocket-Accept")
+    unless response.headers["Sec-WebSocket-Accept"]? == ::HTTP::WebSocket::Protocol.key_challenge(key)
+      raise Socket::Error.new("Handshake got denied. Server did not verify WebSocket challenge.")
     end
     ::HTTP::WebSocket.new(::HTTP::WebSocket::Protocol.new(socket, masked: true))
-  rescue ex
-    socket.close rescue nil
-    raise ex
+  end
+
+  # Bounds a handshake that reads from *socket*. The read timeout is removed
+  # afterwards, as `Connection` and `HTTP::WebSocket#run` read the same socket.
+  private def with_handshake_timeout(socket : TCPSocket, &)
+    socket.read_timeout = @connect_timeout
+    yield
+  ensure
+    socket.read_timeout = nil
   end
 
   private def connect_unix

@@ -289,7 +289,7 @@ class AMQP::Client
       raise_if_closed
 
       msgid = 0_u64
-      @connection.with_lock(flush: !@tx) do |c|
+      @connection.with_lock(flush: false) do |c|
         if blk && !@confirm_mode
           c.unsafe_write Frame::Confirm::Select.new(@id, true)
           @confirm_mode = true
@@ -319,6 +319,7 @@ class AMQP::Client
           pos += length
         end
       end
+      @connection.schedule_flush unless @tx
       msgid
     end
 
@@ -350,23 +351,27 @@ class AMQP::Client
       confirmed
     end
 
-    # Returns when there are no unconfirmed publishes on the channel
-    # Raises if there was any negative acknowledgements
+    # Waits until there are no unconfirmed publishes on the channel.
+    # Returns false if any publish was nacked since the last call
     def wait_for_confirms : Bool
       ensure_confirm_mode
 
       # Checked and registered under the lock, as the read loop can process
       # the last confirm (on another thread) between a check and a receive
       waiter = @confirm_lock.synchronize do
-        return true if @unconfirmed_publishes.empty?
+        return all_acked? if @unconfirmed_publishes.empty?
         ::Channel(Bool).new(1).tap { |w| @confirm_waiters << w }
       end
-      ok = waiter.receive
-      unless ok
-        raise_if_closed
-        raise Error.new("BUG: got nack without closing frame")
-      end
-      ok
+      waiter.receive
+    end
+
+    @nacked = false
+
+    # Call with @confirm_lock held
+    private def all_acked? : Bool
+      acked = !@nacked
+      @nacked = false
+      acked
     end
 
     @unconfirmed_publishes = Deque(Tuple(UInt64, Proc(Bool, Nil)?)).new
@@ -381,7 +386,9 @@ class AMQP::Client
       callback = nil
       callbacks = nil
       waiters = nil
+      all_acked = true
       @confirm_lock.synchronize do
+        @nacked ||= !acked
         if !multiple && (first = @unconfirmed_publishes.first?) && first[0] == delivery_tag
           # Confirms mostly come in order, so the first one is usually it
           callback = @unconfirmed_publishes.shift[1]
@@ -399,11 +406,12 @@ class AMQP::Client
         if @unconfirmed_publishes.empty? && !@confirm_waiters.empty?
           waiters = @confirm_waiters.dup
           @confirm_waiters.clear
+          all_acked = all_acked?
         end
       end
       callback.try &.call(acked)
       callbacks.try &.each &.call(acked)
-      waiters.try &.each &.send(acked)
+      waiters.try &.each &.send(all_acked)
     end
 
     private def ensure_confirm_mode
@@ -526,18 +534,18 @@ class AMQP::Client
     # Acknowledge a message with *delivery_tag*,
     # or all message up and including *delivery_tag* if *multiple* set set
     def basic_ack(delivery_tag : UInt64, multiple = false) : Nil
-      write Frame::Basic::Ack.new(@id, delivery_tag, multiple)
+      write_coalesced Frame::Basic::Ack.new(@id, delivery_tag, multiple)
     end
 
     # Reject a message with *delivery_tag*, optionally *requeue* it
     def basic_reject(delivery_tag : UInt64, requeue = false) : Nil
-      write Frame::Basic::Reject.new(@id, delivery_tag, requeue)
+      write_coalesced Frame::Basic::Reject.new(@id, delivery_tag, requeue)
     end
 
     # Reject a message with *delivery_tag*, optionally *requeue* it
     # Reject all message up to and including *delivery_tag* if *multiple* is true
     def basic_nack(delivery_tag : UInt64, requeue = false, multiple = false) : Nil
-      write Frame::Basic::Nack.new(@id, delivery_tag, multiple, requeue)
+      write_coalesced Frame::Basic::Nack.new(@id, delivery_tag, multiple, requeue)
     end
 
     # Set prefetch limit to *count* messages,
@@ -779,6 +787,11 @@ class AMQP::Client
     private def write(frame)
       raise_if_closed
       @connection.write frame
+    end
+
+    private def write_coalesced(frame)
+      raise_if_closed
+      @connection.write_coalesced frame
     end
 
     private def next_frame : Frame
