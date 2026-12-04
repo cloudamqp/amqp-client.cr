@@ -148,6 +148,7 @@ class AMQP::Client
       @closed = true
       close_io
       @flush_signal.close
+      @heartbeat_stop.close
       @reply_frames.close
       @update_secret_ok.close
       @channels_lock.synchronize do
@@ -217,9 +218,11 @@ class AMQP::Client
     # Sends a heartbeat each `heartbeat / 2` seconds in which no other frame was written
     private def heartbeat_loop
       interval = @heartbeat.seconds / 2
-      until @closed
-        sleep interval
-        break if @closed
+      loop do
+        select
+        when @heartbeat_stop.receive? then break
+        when timeout(interval)
+        end
         next if @wrote.swap(false)
         write Frame::Heartbeat.new
         # Our own heartbeat must not skip the next one
@@ -230,6 +233,7 @@ class AMQP::Client
       Log.debug(exception: ex) { "Could not send heartbeat" }
     end
 
+    @heartbeat_stop = ::Channel(Nil).new
     @write_lock = Mutex.new
     # Atomic because writers and heartbeat_loop can run on different threads
     @wrote = Atomic(Bool).new(false)
@@ -343,6 +347,7 @@ class AMQP::Client
     ensure
       @closed = true
       @flush_signal.close
+      @heartbeat_stop.close
       @reply_frames.close
       close_io
       @channels.each_value &.cleanup
