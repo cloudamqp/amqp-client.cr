@@ -83,9 +83,9 @@ class AMQP::Client
 
     @on_disconnect : Proc(Exception, Nil)?
 
-    # Callback called when the `Connection` is lost at the network layer.
-    # This occurs when the read loop gets an `IO::Error` or an `OpenSSL::Error`
-    # without an AMQP `Connection.Close` frame before the error.
+    # Callback called when the `Connection` is lost without an AMQP
+    # `Connection.Close` frame from the server: the read loop got an
+    # `IO::Error` or an `OpenSSL::Error`, or a frame that it could not read.
     def on_disconnect(&blk : Exception ->)
       @on_disconnect = blk
     end
@@ -104,9 +104,9 @@ class AMQP::Client
     end
 
     private def read_loop
-      io = @io
+      stream = AMQ::Protocol::Stream.new(@io, frame_max: @frame_max)
       loop do
-        Frame.from_io(io) do |f|
+        stream.next_frame do |f|
           Log.debug { "recv #{f.inspect}" }
           case f
           when Frame::Connection::Close
@@ -137,12 +137,12 @@ class AMQP::Client
         end
       rescue ex : IO::Error | OpenSSL::Error
         shutdown_socket
-        notify_disconnected(ex)
+        ex = heartbeat_timeout(ex) if ex.is_a?(IO::TimeoutError)
+        notify_disconnected lost(ex)
         break
       rescue ex
         shutdown_socket
-        close_with ClosedException.new("Connection closed: #{ex.message}", ex)
-        Log.error(exception: ex) { "read_loop exception: #{ex.inspect}" }
+        notify_disconnected close_with(ClosedException.new("Connection closed: #{ex.message}", ex))
         break
       end
     ensure
@@ -158,14 +158,13 @@ class AMQP::Client
       end
     end
 
-    private def notify_disconnected(ex : Exception)
-      if ex.is_a?(IO::TimeoutError)
-        msg = "No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)"
-        ex = IO::TimeoutError.new(msg, ex)
-      end
-      reason = lost(ex)
+    private def heartbeat_timeout(ex : IO::TimeoutError) : IO::TimeoutError
+      IO::TimeoutError.new("No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)", ex)
+    end
+
+    private def notify_disconnected(reason : ClosedException)
       return if reason.client_initiated?
-      ex = reason.cause || ex
+      ex = reason.cause || reason
       if on_disconnect = @on_disconnect
         begin
           on_disconnect.call(ex)
@@ -415,9 +414,10 @@ class AMQP::Client
                    socket : Socket? = io.as?(Socket))
       io.read_timeout = 60.seconds
       connection_information.name ||= name
-      start(io, user, password, connection_information, auth_mechanism)
-      channel_max, frame_max, heartbeat = tune(io, channel_max, frame_max, heartbeat)
-      open(io, vhost)
+      stream = AMQ::Protocol::Stream.new(io, frame_max: frame_max)
+      start(stream, user, password, connection_information, auth_mechanism)
+      channel_max, frame_max, heartbeat = tune(stream, channel_max, frame_max, heartbeat)
+      open(AMQ::Protocol::Stream.new(io, frame_max: frame_max), vhost)
       # The server sends a frame at least every heartbeat, so 2 missed heartbeats is a dead peer
       io.read_timeout = heartbeat.zero? ? nil : heartbeat.seconds * 2
       new(io, socket, channel_max, frame_max, heartbeat)
@@ -437,7 +437,7 @@ class AMQP::Client
       auth_mechanism = auth_mechanism.upcase
       io.write AMQ::Protocol::PROTOCOL_START_0_9_1.to_slice
       io.flush
-      Frame.from_io(io) { |f| f.as?(Frame::Connection::Start) || raise Error::UnexpectedFrame.new(f) }
+      io.next_frame { |f| f.as?(Frame::Connection::Start) || raise Error::UnexpectedFrame.new(f) }
       props = Arguments.new({
         connection_name:  connection_information.name,
         product:          connection_information.product,
@@ -469,13 +469,11 @@ class AMQP::Client
     end
 
     private def self.tune(io, channel_max, frame_max, heartbeat)
-      tune = Frame.from_io(io) do |f|
-        case f
-        when Frame::Connection::Tune  then f
-        when Frame::Connection::Close then raise ClosedException.new(f)
-        else                               raise Error::UnexpectedFrame.new(f)
-        end
-      end
+      tune = case f = io.next_frame
+             when Frame::Connection::Tune  then f
+             when Frame::Connection::Close then raise ClosedException.new(f)
+             else                               raise Error::UnexpectedFrame.new(f)
+             end
 
       negotiated_channel_max = tune.channel_max
       if channel_max > 0
@@ -497,7 +495,7 @@ class AMQP::Client
     private def self.open(io, vhost)
       io.write_bytes Frame::Connection::Open.new(vhost), IO::ByteFormat::NetworkEndian
       io.flush
-      Frame.from_io(io) do |f|
+      io.next_frame do |f|
         case f
         when Frame::Connection::OpenOk then f
         when Frame::Connection::Close

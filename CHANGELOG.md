@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `basic_consume` on a connection or channel that was already closed waited forever for a `ConsumeOk`
 - `wait_for_confirms` returned `true` after a close with publishes still unconfirmed, and raised `::Channel::ClosedError` if it was waiting when the channel closed
 - `on_disconnect` was called after `Connection#close(no_wait: true)`
+- `on_disconnect` is called when a frame from the server can't be decoded
+- A frame larger than the negotiated `frame_max` closes the connection instead of being read
 - `wait_for_confirms` returns false when a publish was nacked
 - Crash when closing a TLS connection while other threads write to it
 - `connect` no longer waits forever when the peer accepts the TCP connection but never answers the TLS handshake or the WebSocket upgrade [#90](https://github.com/cloudamqp/amqp-client.cr/issues/90)
