@@ -71,6 +71,29 @@ private def fake_amqp_server_that_closes(done : ::Channel(Nil)) : Int32
   end
 end
 
+# A message body that has the connection closed, by another fiber, while it is read
+private class ClosingBody < IO
+  def initialize(@conn : AMQP::Client::Connection)
+    @closing = false
+  end
+
+  def read(slice : Bytes) : Int32
+    unless @closing
+      @closing = true
+      conn = @conn
+      spawn { conn.close(no_wait: true) }
+      until conn.close_reason
+        Fiber.yield
+      end
+    end
+    slice.size
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("read only")
+  end
+end
+
 describe AMQP::Client::Connection do
   describe "network-level disconnect" do
     it "invokes on_disconnect with the exception when read_loop sees IO::Error" do
@@ -142,16 +165,165 @@ describe AMQP::Client::Connection do
       stop.try &.close
     end
 
-    it "raises the write error from a call that waits for a reply" do
+    it "raises ClosedException from a call whose flush fails" do
       stop = ::Channel(Nil).new
       port = fake_amqp_server { |_sock| stop.receive? }
 
       conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
       conn.on_disconnect { }
       conn.@io.as(TCPSocket).close_write
-      expect_raises(IO::Error) { conn.channel }
+      expect_raises(AMQP::Client::Connection::ClosedException, /Connection lost/) { conn.channel }
     ensure
       stop.try &.close
+    end
+
+    it "finishes a publish that the connection is closed during" do
+      frames = ::Channel(Array(String)).new(1)
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock, frame_max: 131_072_u32)
+        stream.next_frame # Channel.Open
+        sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(1_u16), IO::ByteFormat::NetworkEndian)
+        sock.flush
+        seen = [] of String
+        until seen.last? == "Close"
+          seen << stream.next_frame.class.name.split("::").last
+        end
+        frames.send seen
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      ch = conn.channel
+      ch.basic_publish(ClosingBody.new(conn), 200_000, "", "q")
+      select
+      when seen = frames.receive
+        seen.should eq %w[Publish Header BytesBody BytesBody Close]
+      when timeout(2.seconds)
+        fail "no Close within 2s"
+      end
+    end
+
+    it "can open a channel from a confirm block called by close" do
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock)
+        stream.next_frame # Channel.Open
+        sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(1_u16), IO::ByteFormat::NetworkEndian)
+        sock.flush
+        loop { stream.next_frame }
+      rescue IO::Error
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      ch = conn.channel
+      error = nil
+      ch.basic_publish("", "", "q") do
+        conn.channel
+      rescue ex
+        error = ex
+      end
+      conn.close(no_wait: true)
+      error.should be_a(AMQP::Client::Connection::ClosedException)
+    end
+
+    it "wakes a waiting call when a confirm block raises as the connection is lost" do
+      format = IO::ByteFormat::NetworkEndian
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock)
+        loop do
+          case f = stream.next_frame
+          when AMQ::Protocol::Frame::Channel::Open
+            sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(f.channel), format)
+            sock.flush
+          when AMQ::Protocol::Frame::Queue::Declare
+            break
+          end
+        end
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      publisher = conn.channel
+      waiting = conn.channel
+      publisher.basic_publish("", "", "q") do |ok|
+        publisher.basic_publish("", "", "q") unless ok
+      end
+      within(2.seconds, "queue_declare") do
+        expect_raises(AMQP::Client::Connection::ClosedException) { waiting.queue_declare("q") }
+      end
+    end
+
+    it "stays open when the server cancels a consumer on a channel the client is closing" do
+      format = IO::ByteFormat::NetworkEndian
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock)
+        loop do
+          case f = stream.next_frame
+          when AMQ::Protocol::Frame::Channel::Open
+            sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(f.channel), format)
+          when AMQ::Protocol::Frame::Channel::Close
+            sock.write_bytes(AMQ::Protocol::Frame::Basic::Cancel.new(f.channel, "tag", false), format)
+            sock.write_bytes(AMQ::Protocol::Frame::Channel::CloseOk.new(f.channel), format)
+          end
+          sock.flush
+        end
+      rescue IO::Error
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      within(2.seconds, "close") { conn.channel.close }
+      within(2.seconds, "channel") { conn.channel }
+      conn.closed?.should be_false
+    end
+
+    it "returns from a close called in on_close" do
+      registered = ::Channel(Nil).new
+      reply = ::Channel(AMQ::Protocol::Frame).new(1)
+      port = fake_amqp_server do |sock|
+        registered.receive
+        sock.write_bytes(AMQ::Protocol::Frame::Connection::Close.new(320_u16, "CONNECTION_FORCED", 0_u16, 0_u16), IO::ByteFormat::NetworkEndian)
+        sock.flush
+        AMQ::Protocol::Stream.new(sock).next_frame { |f| reply.send f }
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      returned = ::Channel(Nil).new(1)
+      conn.on_close do |_, _|
+        conn.close
+        returned.send nil
+      end
+      registered.send nil
+      within(2.seconds, "close") { returned.receive }
+      within(2.seconds, "the reply") { reply.receive.should be_a(AMQ::Protocol::Frame::Connection::CloseOk) }
+    end
+
+    it "raises ClosedException from a publish whose write fails" do
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock)
+        stream.next_frame # Channel.Open
+        sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(1_u16), IO::ByteFormat::NetworkEndian)
+        sock.flush
+        sleep
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      ch = conn.channel
+      # Writes fail from here on, while the read loop still waits for the server
+      conn.@socket.try &.close_write
+      # Larger than the write buffer, so it is written before the flush
+      expect_raises(AMQP::Client::Connection::ClosedException, "Connection lost") do
+        ch.basic_publish(Bytes.new(100_000), "", "q")
+      end
+      conn.closed?.should be_true
+    end
+
+    it "doesn't raise from close when the Close frame can't be written" do
+      port = fake_amqp_server { |_sock| sleep }
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.@socket.try do |socket|
+        # Unbuffered, so the frame fails when written rather than when flushed
+        socket.sync = true
+        socket.close_write
+      end
+      conn.close
+      conn.closed?.should be_true
     end
 
     it "replies CloseOk when the server closes the connection" do
@@ -191,6 +363,262 @@ describe AMQP::Client::Connection do
       entry.should_not be_nil
       entry.try(&.severity).should eq ::Log::Severity::Error
     end
+
+    it "raises on a write after the connection is lost" do
+      done = ::Channel(Nil).new
+      port = fake_amqp_server_that_closes(done)
+
+      disconnected = ::Channel(Nil).new(1)
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.on_disconnect { disconnected.send nil }
+      done.receive
+      select
+      when disconnected.receive
+      when timeout(2.seconds)
+        fail "on_disconnect was not invoked within 2s of peer disconnect"
+      end
+
+      expect_raises(AMQP::Client::Connection::ClosedException, "Connection lost") do
+        conn.write AMQ::Protocol::Frame::Heartbeat.new
+      end
+    end
+
+    it "raises from a call waiting for its reply when the connection is lost" do
+      port = fake_amqp_server do |sock|
+        AMQ::Protocol::Stream.new(sock).next_frame { |_f| } # Channel.Open
+        sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(1_u16), IO::ByteFormat::NetworkEndian)
+        sock.flush
+        AMQ::Protocol::Stream.new(sock).next_frame { |_f| } # Queue.Declare
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.on_disconnect { }
+      ch = conn.channel
+
+      expect_raises(AMQP::Client::Connection::ClosedException, "Connection lost") do
+        ch.queue_declare("q")
+      end
+    end
+
+    it "raises from update_secret when the connection is lost" do
+      port = fake_amqp_server do |sock|
+        AMQ::Protocol::Stream.new(sock).next_frame { |_f| } # Connection.UpdateSecret
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.on_disconnect { }
+
+      expect_raises(AMQP::Client::Connection::ClosedException, "Connection lost") do
+        conn.update_secret("secret", "reason")
+      end
+    end
+  end
+
+  describe "closed by the client" do
+    it "raises from calls on the connection's channels" do
+      with_connection do |c|
+        ch = c.channel
+        c.close
+        expect_raises(AMQP::Client::Connection::ClosedException, "Connection closed by client") do
+          ch.basic_publish "", "", "q"
+        end
+      end
+    end
+
+    it "raises from calls on the channel" do
+      with_connection do |c|
+        ch = c.channel
+        ch.close
+        expect_raises(AMQP::Client::Channel::ClosedException, "Channel closed by client") do
+          ch.basic_publish "", "", "q"
+        end
+      end
+    end
+
+    it "raises from a call waiting for its reply" do
+      with_connection do |c|
+        ch = c.channel
+        result = ::Channel(Exception?).new(1)
+        spawn do
+          ch.queue_declare("", durable: false, exclusive: true)
+          result.send nil
+        rescue ex
+          result.send ex
+        end
+        Fiber.yield
+        c.close(no_wait: true)
+        select
+        when ex = result.receive
+          ex.should be_a AMQP::Client::Connection::ClosedException
+        when timeout(1.second)
+          fail "queue_declare didn't return"
+        end
+      end
+    end
+
+    it "doesn't call on_disconnect after close without waiting" do
+      with_connection do |c|
+        disconnected = ::Channel(Exception).new(1)
+        c.on_disconnect { |ex| disconnected.send ex }
+        c.close(no_wait: true)
+        select
+        when ex = disconnected.receive
+          fail "on_disconnect called: #{ex.message}"
+        when timeout(200.milliseconds)
+        end
+      end
+    end
+
+    it "keeps the socket open for a close in progress when called again" do
+      with_connection do |c|
+        disconnected = ::Channel(Exception).new(1)
+        c.on_disconnect { |ex| disconnected.send ex }
+        first = ::Channel(Nil).new(1)
+        spawn do
+          c.close
+          first.send nil
+        end
+        Fiber.yield
+        c.close
+        within(5.seconds, "the first close") { first.receive }
+        select
+        when ex = disconnected.receive
+          fail "on_disconnect called: #{ex.message}"
+        when timeout(100.milliseconds)
+        end
+      end
+    end
+
+    it "raises from wait_for_confirms with publishes still unconfirmed" do
+      with_connection do |c|
+        ch = c.channel
+        ch.confirm_select
+        q = ch.queue("", durable: false, exclusive: true)
+        100.times { q.publish "" }
+        c.close(no_wait: true)
+        expect_raises(AMQP::Client::Connection::ClosedException) { ch.wait_for_confirms }
+      end
+    end
+
+    it "returns from close when deliveries arrive for a consumer that acks" do
+      format = IO::ByteFormat::NetworkEndian
+      port = fake_amqp_server do |sock|
+        stream = AMQ::Protocol::Stream.new(sock)
+        loop do
+          case f = stream.next_frame
+          when AMQ::Protocol::Frame::Channel::Open
+            sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(f.channel), format)
+          when AMQ::Protocol::Frame::Basic::Consume
+            sock.write_bytes(AMQ::Protocol::Frame::Basic::ConsumeOk.new(f.channel, "tag"), format)
+          when AMQ::Protocol::Frame::Connection::Close
+            # Deliveries that were on their way when the client closed
+            3_u64.times do |i|
+              sock.write_bytes(AMQ::Protocol::Frame::Basic::Deliver.new(1_u16, "tag", i + 1, false, "", "q"), format)
+              sock.write_bytes(AMQ::Protocol::Frame::Header.new(1_u16, 60_u16, 0_u16, 0_u64, AMQ::Protocol::Properties.new), format)
+            end
+            sock.write_bytes(AMQ::Protocol::Frame::Connection::CloseOk.new, format)
+          end
+          sock.flush
+        end
+      rescue IO::Error
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      conn.channel.basic_consume("q", no_ack: false, &.ack)
+      within(2.seconds, "close") { conn.close }
+    end
+
+    it "returns true from wait_for_confirms when every publish was confirmed before the close" do
+      with_connection do |c|
+        ch = c.channel
+        ch.confirm_select
+        q = ch.queue("", durable: false, exclusive: true)
+        q.publish ""
+        ch.wait_for_confirms.should be_true
+        c.close
+        ch.wait_for_confirms.should be_true
+      end
+    end
+
+    it "raises from a wait_for_confirms that is waiting" do
+      port = fake_amqp_server do |sock|
+        loop do
+          AMQ::Protocol::Stream.new(sock).next_frame do |f|
+            reply = case f
+                    when AMQ::Protocol::Frame::Channel::Open   then AMQ::Protocol::Frame::Channel::OpenOk.new(f.channel)
+                    when AMQ::Protocol::Frame::Confirm::Select then AMQ::Protocol::Frame::Confirm::SelectOk.new(f.channel)
+                    end
+            if reply
+              sock.write_bytes reply, IO::ByteFormat::NetworkEndian
+              sock.flush
+            end
+          end
+        end
+      rescue IO::Error
+      end
+
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+      ch = conn.channel
+      ch.confirm_select
+      ch.basic_publish "", "", "q"
+      result = ::Channel(Exception?).new(1)
+      spawn do
+        ch.wait_for_confirms
+        result.send nil
+      rescue ex
+        result.send ex
+      end
+      Fiber.yield
+      conn.close(no_wait: true)
+      within(5.seconds, "wait_for_confirms") do
+        result.receive.should be_a AMQP::Client::Connection::ClosedException
+      end
+    end
+
+    it "raises from transaction what the block raised" do
+      with_channel do |ch|
+        expect_raises(Exception, "boom") do
+          ch.transaction do
+            ch.close
+            raise "boom"
+          end
+        end
+      end
+    end
+  end
+
+  it "raises the server's reason from a channel close that crossed the server's" do
+    with_channel do |ch|
+      ch.basic_publish "", "no-such-exchange"
+      expect_raises(AMQP::Client::Channel::ClosedException, /NOT_FOUND/) { ch.close }
+    end
+  end
+
+  it "keeps a channel's id until the CloseOk for a close that crossed the server's" do
+    format = IO::ByteFormat::NetworkEndian
+    port = fake_amqp_server do |sock|
+      stream = AMQ::Protocol::Stream.new(sock)
+      loop do
+        case f = stream.next_frame
+        when AMQ::Protocol::Frame::Channel::Open
+          sock.write_bytes(AMQ::Protocol::Frame::Channel::OpenOk.new(f.channel), format)
+        when AMQ::Protocol::Frame::Basic::Publish
+          sock.write_bytes(AMQ::Protocol::Frame::Channel::Close.new(f.channel, 404_u16, "NOT_FOUND", 60_u16, 40_u16), format)
+        when AMQ::Protocol::Frame::Channel::Close
+          # Time for the client to open a channel before this CloseOk
+          sleep 50.milliseconds
+          sock.write_bytes(AMQ::Protocol::Frame::Channel::CloseOk.new(f.channel), format)
+        end
+        sock.flush
+      end
+    rescue IO::Error
+    end
+
+    conn = AMQP::Client.new(host: "127.0.0.1", port: port).connect
+    ch = conn.channel
+    ch.basic_publish "", "no-such-exchange"
+    expect_raises(AMQP::Client::Channel::ClosedException, /NOT_FOUND/) { ch.close }
+    within(2.seconds, "channel") { conn.channel.id.should eq ch.id }
   end
 
   describe "heartbeats" do
@@ -297,6 +725,24 @@ describe AMQP::Client::Connection do
       when timeout(5.seconds)
         fail "basic_publish was still blocked 5s after the WebSocket peer went silent"
       end
+    ensure
+      switch.try &.frozen = false
+    end
+
+    it "calls on_disconnect when a write fails on a WebSocket whose peer is silent" do
+      switch = ProxySwitch.new
+      port = freezable_proxy(15_672, switch)
+      conn = AMQP::Client.new(host: "127.0.0.1", port: port, websocket: true).connect
+      disconnected = ::Channel(Exception).new(1)
+      conn.on_disconnect { |ex| disconnected.send ex }
+      ch = conn.channel
+      switch.frozen = true
+      # Writes fail from here on, while the read loop still waits for the server
+      conn.@socket.try &.close_write
+      expect_raises(AMQP::Client::Connection::ClosedException, "Connection lost") do
+        ch.queue_declare("q")
+      end
+      within(2.seconds, "on_disconnect") { disconnected.receive }
     ensure
       switch.try &.frozen = false
     end
