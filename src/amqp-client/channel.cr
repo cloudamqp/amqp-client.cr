@@ -132,15 +132,15 @@ class AMQP::Client
           process_deliver
         end
       when Frame::Basic::Cancel
-        process_cancel(frame.consumer_tag, frame.no_wait)
+        process_cancel(frame.consumer_tag, frame.no_wait?)
       when Frame::Basic::CancelOk
         process_cancel_ok(frame.consumer_tag)
       when Frame::Basic::Ack
-        process_confirm(true, frame.delivery_tag, frame.multiple)
+        process_confirm(true, frame.delivery_tag, frame.multiple?)
       when Frame::Basic::Nack
-        process_confirm(false, frame.delivery_tag, frame.multiple)
+        process_confirm(false, frame.delivery_tag, frame.multiple?)
       when Frame::Channel::Flow
-        process_flow frame.active
+        process_flow frame.active?
       when Frame::Channel::Close
         close frame
       when Frame::Basic::ConsumeOk
@@ -194,7 +194,7 @@ class AMQP::Client
         if deliveries = @consumers.lock { |consumers| consumers[f.consumer_tag]? }
           msg = DeliverMessage.new(self, f.exchange, f.routing_key,
             f.delivery_tag, @next_msg_props.not_nil!, @next_body_io.not_nil!,
-            f.redelivered)
+            f.redelivered?)
           begin
             deliveries.send(msg)
           rescue ::Channel::ClosedError
@@ -214,7 +214,7 @@ class AMQP::Client
       when Frame::Basic::GetOk
         msg = GetMessage.new(self, f.exchange, f.routing_key,
           f.delivery_tag, @next_msg_props.not_nil!, @next_body_io.not_nil!,
-          f.redelivered, f.message_count)
+          f.redelivered?, f.message_count)
         @basic_get.send(msg)
       else
         raise Error.new("BUG: Unexpected process_delivery frame #{f.inspect}")
