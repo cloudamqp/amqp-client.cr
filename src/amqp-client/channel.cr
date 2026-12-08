@@ -17,7 +17,6 @@ class AMQP::Client
     @prefetch_count = 0u16
     @confirm_mode = false
     @server_flow = true
-    @closed = false
 
     # :nodoc:
     def initialize(@connection : Connection, @id : UInt16)
@@ -40,23 +39,31 @@ class AMQP::Client
     # Close the channel
     # The *reason* might be logged by the server
     def close(reason = "", code = 200) : Nil
-      return if @closed
-      @closed = true
-      write Frame::Channel::Close.new(@id, code.to_u16, reason, 0, 0)
+      return if closed?
+      # Set before the Close frame is written, and only the close that sets it goes on
+      by_client = ClosedException.new("Channel closed by client", client_initiated: true)
+      _, first = @close_reason.compare_and_set(nil, by_client)
+      return unless first
+      @connection.write Frame::Channel::Close.new(@id, code.to_u16, reason, 0, 0)
       @consumers.lock &.each_value(&.close)
       expect Frame::Channel::CloseOk
       cleanup
+      # The server closed the channel too, before it read this close
+      raise_if_closed unless closed_by_client?
     end
 
     # :nodoc:
     def close(frame : Frame::Channel::Close) : Nil
+      # Set before CloseOk is written, and replaces the reason of a crossing client close
+      previous = @close_reason.swap(ClosedException.new(frame))
+      # A crossing client close keeps the id until its own CloseOk has arrived
+      crossed = previous.try(&.client_initiated?) || false
+      @connection.release(self) unless crossed
       begin
-        write Frame::Channel::CloseOk.new(@id)
+        @connection.write Frame::Channel::CloseOk.new(@id)
       rescue ex
         Log.error(exception: ex) { "Couldn't write CloseOk frame" }
       end
-      @closed = true
-      @closing_frame = frame
       if on_close = @on_close
         begin
           on_close.call(frame.reply_code, frame.reply_text)
@@ -66,7 +73,8 @@ class AMQP::Client
       else
         Log.info { "Channel closed by server: #{frame.inspect}" } unless @on_close
       end
-      cleanup
+      # The client's `#close` cleans up when it gets its CloseOk
+      cleanup unless crossed
     end
 
     # Stop/start the flow of messages to consumers
@@ -76,22 +84,28 @@ class AMQP::Client
       expect Frame::Channel::FlowOk
     end
 
-    def closed?
-      @closed
+    # Returns `true` once the channel or its connection is closed, when calls raise
+    def closed? : Bool
+      !close_reason.nil?
     end
 
     # :nodoc:
     def cleanup
-      @closed = true
       callbacks, waiters = @confirm_lock.synchronize do
         cbs = @unconfirmed_publishes.compact_map { |(_, cb)| cb }
+        @unconfirmed_lost = true unless @unconfirmed_publishes.empty?
         @unconfirmed_publishes.clear
         w = @confirm_waiters.dup
         @confirm_waiters.clear
         {cbs, w}
       end
-      # Outside of @confirm_lock, see process_confirm
-      callbacks.each &.call(false)
+      # Outside of @confirm_lock, and no block may stop the rest of the cleanup
+      callbacks.each do |callback|
+        callback.call(false)
+      rescue ClosedException | Connection::ClosedException
+      rescue ex
+        Log.error(exception: ex) { "Uncaught exception in confirm block" }
+      end
       waiters.each &.close
       @reply_frames.close
       @basic_get.close
@@ -143,6 +157,9 @@ class AMQP::Client
         process_flow frame.active?
       when Frame::Channel::Close
         close frame
+      when Frame::Channel::CloseOk
+        @connection.release(self)
+        @reply_frames.send frame
       when Frame::Basic::ConsumeOk
         # Registered here, before the next frame is read, as the deliveries
         # that follow ConsumeOk can't wait for the fiber that called
@@ -167,7 +184,7 @@ class AMQP::Client
     end
 
     private def process_cancel(consumer_tag : String, no_wait : Bool)
-      Log.warn { "Consumer #{consumer_tag} cancelled by server" } unless @on_cancel || @closed || @connection.closed?
+      Log.warn { "Consumer #{consumer_tag} cancelled by server" } unless @on_cancel || closed?
       begin
         @on_cancel.try &.call(consumer_tag)
       rescue ex
@@ -178,7 +195,7 @@ class AMQP::Client
       else
         Log.warn { "Consumer tag '#{consumer_tag}' already cancelled" }
       end
-      write Frame::Basic::CancelOk.new(@id, consumer_tag) unless no_wait
+      reply Frame::Basic::CancelOk.new(@id, consumer_tag) unless no_wait
     end
 
     private def process_cancel_ok(consumer_tag : String)
@@ -198,10 +215,10 @@ class AMQP::Client
           begin
             deliveries.send(msg)
           rescue ::Channel::ClosedError
-            Log.debug { "Consumer tag '#{f.consumer_tag}' is cancelled" } unless @closed
+            Log.debug { "Consumer tag '#{f.consumer_tag}' is cancelled" } unless closed?
           end
         else
-          Log.debug { "Consumer tag '#{f.consumer_tag}' not found" } unless @closed
+          Log.debug { "Consumer tag '#{f.consumer_tag}' not found" } unless closed?
         end
       when Frame::Basic::Return
         msg = ReturnedMessage.new(f.reply_code, f.reply_text,
@@ -235,7 +252,7 @@ class AMQP::Client
 
     private def process_flow(active : Bool)
       @server_flow = active
-      write Frame::Channel::FlowOk.new(@id, active)
+      reply Frame::Channel::FlowOk.new(@id, active)
     end
 
     # Publish a *bytes* message, to an *exchange* with *routing_key*
@@ -286,10 +303,10 @@ class AMQP::Client
     def basic_publish(body : IO | Bytes, bytesize : Int, exchange : String, routing_key = "",
                       mandatory = false, immediate = false, props properties = Properties.new,
                       blk : Proc(Bool, Nil)? = nil) : UInt64
-      raise_if_closed
-
       msgid = 0_u64
       @connection.with_lock(flush: false) do |c|
+        # Under the write lock, see `#write`
+        raise_if_closed
         if blk && !@confirm_mode
           c.unsafe_write Frame::Confirm::Select.new(@id, true)
           @confirm_mode = true
@@ -333,7 +350,7 @@ class AMQP::Client
         wg.done
       end
       wg.wait
-      raise_if_closed
+      raise_if_closed unless confirmed
       confirmed
     end
 
@@ -347,7 +364,7 @@ class AMQP::Client
         wg.done
       end
       wg.wait
-      raise_if_closed
+      raise_if_closed unless confirmed
       confirmed
     end
 
@@ -359,10 +376,13 @@ class AMQP::Client
       # Checked and registered under the lock, as the read loop can process
       # the last confirm (on another thread) between a check and a receive
       waiter = @confirm_lock.synchronize do
+        raise_closed if @unconfirmed_lost
         return all_acked? if @unconfirmed_publishes.empty?
         ::Channel(Bool).new(1).tap { |w| @confirm_waiters << w }
       end
       waiter.receive
+    rescue ::Channel::ClosedError
+      raise_closed
     end
 
     @nacked = false
@@ -375,6 +395,8 @@ class AMQP::Client
     end
 
     @unconfirmed_publishes = Deque(Tuple(UInt64, Proc(Bool, Nil)?)).new
+    # Set when the channel closed with publishes that will never be confirmed
+    @unconfirmed_lost = false
     # Fibers in wait_for_confirms, woken when there are no unconfirmed publishes
     @confirm_waiters = Array(::Channel(Bool)).new
     @confirm_lock = Mutex.new
@@ -423,9 +445,8 @@ class AMQP::Client
     def basic_get(queue : String, no_ack = true) : GetMessage?
       write Frame::Basic::Get.new(@id, 0_u16, queue, no_ack)
       @basic_get.receive
-    rescue ex : ::Channel::ClosedError
-      raise_if_closed(cause: ex)
-      raise ex
+    rescue ::Channel::ClosedError
+      raise_closed
     end
 
     # :nodoc:
@@ -463,16 +484,18 @@ class AMQP::Client
       # basic.consume frames are written, which the ConsumeOks come in.
       deliveries = Deliveries.new(@prefetch_count.to_i32)
       pending = PendingConsumer.new(deliveries, ::Channel(Frame::Basic::ConsumeOk).new(1))
-      raise_if_closed
       @connection.with_lock do |c|
-        @pending_consumers.lock &.push(pending)
+        # Under the lock cleanup closes pending consumers with, so none is left waiting
+        @pending_consumers.lock do |consumers|
+          raise_closed if closed?
+          consumers.push(pending)
+        end
         c.unsafe_write Frame::Basic::Consume.new(@id, 0_u16, queue, tag, false, no_ack, exclusive, false, arguments)
       end
       ok = begin
         pending.ok.receive
-      rescue ex : ::Channel::ClosedError
-        raise_if_closed(ex)
-        raise Error.new("BUG: Channel::ClosedError but not closing frame")
+      rescue ::Channel::ClosedError
+        raise_closed
       end
       done = ::Channel(Exception?).new
       work_pool.times do |i|
@@ -486,7 +509,8 @@ class AMQP::Client
             raise ex
           end
         end
-        raise_if_closed
+        # A close by the client is how a blocking consumer is stopped
+        raise_if_closed unless closed_by_client?
       else
         done.close
       end
@@ -505,11 +529,17 @@ class AMQP::Client
         begin
           blk.call(msg)
         rescue ex
-          if log_errors
+          # Once the channel is closed, an ack from the block raises
+          closed = ex.is_a?(ClosedException | Connection::ClosedException)
+          # Checked before the close below, which is a close by the client too
+          stopped = closed && closed_by_client?
+          if log_errors && !(closed? && closed)
             Log.error(exception: ex) { "Uncaught exception in consumer, closing channel" }
           end
+          # So that the read loop doesn't wait for this consumer to take a delivery
+          deliveries.close
           close("Uncaught exception in consumer #{consumer_tag}", 500) rescue nil
-          done.send(ex) rescue nil
+          done.send(stopped ? nil : ex) rescue nil
           return
         end
       end
@@ -777,28 +807,41 @@ class AMQP::Client
       begin
         yield
       rescue ex
-        tx_rollback
+        tx_rollback unless closed?
         raise ex
       else
         tx_commit
       end
     end
 
+    # Checked under the write lock, as no frame may follow the CloseOk the read loop writes
     private def write(frame)
-      raise_if_closed
-      @connection.write frame
+      @connection.with_lock do |c|
+        raise_if_closed
+        c.unsafe_write frame
+      end
     end
 
+    # For frames written at a high rate, such as acks, which the flush loop flushes
     private def write_coalesced(frame)
-      raise_if_closed
-      @connection.write_coalesced frame
+      @connection.with_lock(flush: false) do |c|
+        raise_if_closed
+        c.unsafe_write frame
+      end
+      @connection.schedule_flush
+    end
+
+    # For replies written by the read loop, which a closed channel must not end
+    private def reply(frame : Frame) : Nil
+      write frame
+    rescue ClosedException | Connection::ClosedException
+      Log.debug { "Channel closed, not sending #{frame.inspect}" }
     end
 
     private def next_frame : Frame
       @reply_frames.receive
-    rescue ex : ::Channel::ClosedError
-      raise_if_closed(ex)
-      raise Error.new("BUG: Channel::ClosedError but not closing frame")
+    rescue ::Channel::ClosedError
+      raise_closed
     end
 
     private macro expect(clz)
@@ -806,13 +849,31 @@ class AMQP::Client
       frame.as?({{ clz }}) || raise Error::UnexpectedFrame.new(frame)
     end
 
-    private def raise_if_closed(cause ex : Exception? = nil)
-      if frame = @closing_frame
-        raise ClosedException.new frame, cause: ex
+    # Why the server or the client closed the channel, set before cleanup
+    @close_reason = Atomic(ClosedException?).new(nil)
+
+    # The only close state, with the connection's reason first as it is the cause
+    private def close_reason : Error?
+      @connection.close_reason || @close_reason.get
+    end
+
+    # Raises a copy, so that each raise gets its own backtrace
+    private def raise_if_closed : Nil
+      if reason = close_reason
+        raise reason.dup
       end
-      if frame = @connection.closing_frame
-        raise Connection::ClosedException.new frame, cause: ex
+    end
+
+    private def closed_by_client? : Bool
+      case reason = close_reason
+      when Connection::ClosedException, ClosedException then reason.client_initiated?
+      else                                                   false
       end
+    end
+
+    private def raise_closed : NoReturn
+      raise_if_closed
+      raise ClosedException.new("Channel closed")
     end
 
     def inspect(io : IO) : Nil

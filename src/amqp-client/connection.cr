@@ -12,11 +12,12 @@ class AMQP::Client
     @reply_frames = ::Channel(Frame).new
     getter closing_frame : Frame::Connection::Close?
     getter channel_max, frame_max
-    # Returns `true` after the connection closes for any reason: a clean
-    # close, a close from the server, or a transport failure. See `#on_close`
-    # and `#on_disconnect` for the related callbacks.
-    getter? closed = false
     getter? blocked = false
+
+    # Returns `true` once the connection is closed for any reason, when calls raise
+    def closed? : Bool
+      !close_reason.nil?
+    end
 
     protected def initialize(@io : UNIXSocket | TCPSocket | OpenSSL::SSL::Socket::Client | WebSocketIO,
                              @socket : Socket?,
@@ -66,9 +67,7 @@ class AMQP::Client
       write Frame::Connection::UpdateSecret.new(secret, reason)
       @update_secret_ok.receive
     rescue ::Channel::ClosedError
-      if f = @closing_frame
-        raise ClosedException.new(f)
-      end
+      raise_closed
     end
 
     @on_close : Proc(UInt16, String, Nil)?
@@ -143,28 +142,38 @@ class AMQP::Client
         break
       rescue ex
         shutdown_socket
+        close_with ClosedException.new("Connection closed: #{ex.message}", ex)
         Log.error(exception: ex) { "read_loop exception: #{ex.inspect}" }
         break
       end
     ensure
-      @closed = true
+      # Only a CloseOk that the client didn't ask for gets here without a reason
+      close_with ClosedException.new("Connection closed")
+      cleanup
+    end
+
+    # Closes the socket and wakes every waiting call, from the read loop and `#close`
+    private def cleanup : Nil
       close_io
       @flush_signal.close
       @heartbeat_stop.close
       @reply_frames.close
       @update_secret_ok.close
-      @channels_lock.synchronize do
-        @channels.each_value &.cleanup
-        @channels.clear
+      # Outside of the channels lock, as a confirm block can open a channel
+      channels = @channels_lock.synchronize do
+        @channels.values.tap { @channels.clear }
       end
+      channels.each &.cleanup
     end
 
     private def notify_disconnected(ex : Exception)
-      ex = @flush_error || ex
       if ex.is_a?(IO::TimeoutError)
         msg = "No frame from the server in #{@heartbeat.to_i32 * 2}s (heartbeat timeout)"
         ex = IO::TimeoutError.new(msg, ex)
       end
+      reason = lost(ex)
+      return if reason.client_initiated?
+      ex = reason.cause || ex
       if on_disconnect = @on_disconnect
         begin
           on_disconnect.call(ex)
@@ -177,6 +186,8 @@ class AMQP::Client
     end
 
     private def process_close(f)
+      @closing_frame = f
+      close_with ClosedException.new(f)
       if on_close = @on_close
         begin
           on_close.call(f.reply_code, f.reply_text)
@@ -187,34 +198,24 @@ class AMQP::Client
         Log.info { "Connection closed by server: #{f.reply_text} (code #{f.reply_code})" }
       end
       begin
-        write Frame::Connection::CloseOk.new
+        write_close_frame Frame::Connection::CloseOk.new
       rescue ex
         Log.error(exception: ex) { "Couldn't write CloseOk frame" }
       end
-      @closing_frame = f
     end
 
     private def process_channel_frame(f)
-      ch = case f
-           when Frame::Channel::Close, Frame::Channel::CloseOk
-             @channels_lock.synchronize do
-               @channels.delete f.channel
-             end
-           else
-             @channels.fetch(f.channel, nil)
-           end
-      if ch
+      if ch = @channels.fetch(f.channel, nil)
         ch.incoming f
       else
         Log.error { "Channel #{f.channel} not open for frame #{f.inspect}" }
       end
+    end
 
-      case f
-      when Frame::Channel::Close, Frame::Channel::CloseOk
-        @channels_lock.synchronize do
-          @channels.delete f.channel
-        end
-      end
+    # :nodoc:
+    # Frees the id of a channel that is closed on both sides, for a new channel
+    def release(channel : Channel) : Nil
+      @channels_lock.synchronize { @channels.delete channel.id }
     end
 
     # Sends a heartbeat each `heartbeat / 2` seconds in which no other frame was written
@@ -242,56 +243,94 @@ class AMQP::Client
 
     # :nodoc:
     def write(frame : Frame)
-      @write_lock.synchronize do
-        unsafe_write(frame)
-        @io.flush
-        @wrote.set(true)
-      end
+      with_lock &.unsafe_write(frame)
     end
 
     # :nodoc:
-    # For frames written at a high rate, such as acks. They are flushed
-    # by the flush loop, together with the frames written after them.
+    # For frames written at a high rate, such as acks, which the flush loop flushes
     def write_coalesced(frame : Frame)
-      @write_lock.synchronize do
-        unsafe_write(frame)
-      end
+      with_lock(flush: false, &.unsafe_write(frame))
       schedule_flush
     end
 
     # :nodoc:
-    def unsafe_write(frame : Frame)
-      if @closed
-        if f = @closing_frame
-          raise ClosedException.new(f)
-        else
-          return
-        end
-      end
-      begin
-        @io.write_bytes frame, ::IO::ByteFormat::NetworkEndian
-      rescue ex
-        raise Error.new(cause: ex)
-      end
+    # Call from `#with_lock`, which checks once that the connection is open
+    def unsafe_write(frame : Frame) : Nil
+      @io.write_bytes frame, ::IO::ByteFormat::NetworkEndian
       Log.debug { "sent #{frame.inspect}" }
+    rescue ex : IO::Error | OpenSSL::Error
+      write_failed(ex)
+    rescue ex
+      raise Error.new(cause: ex)
+    end
+
+    # Skips the closed check, as the close reason is set before this frame is written
+    private def write_close_frame(frame : Frame) : Nil
+      @write_lock.synchronize do
+        unsafe_write frame
+        @io.flush
+      end
+    end
+
+    # Why the connection closed, and its only close state, set before cleanup
+    @close_reason = Atomic(ClosedException?).new(nil)
+
+    # :nodoc:
+    def close_reason : ClosedException?
+      @close_reason.get
+    end
+
+    # The first reason wins, as a failed flush or a client close fails the read loop too
+    private def close_with(reason : ClosedException) : ClosedException
+      current, _ = @close_reason.compare_and_set(nil, reason)
+      current || reason
+    end
+
+    private def lost(ex : Exception) : ClosedException
+      close_with ClosedException.new("Connection lost: #{ex.message}", ex)
+    end
+
+    # :nodoc:
+    # Raises a copy, so that each raise gets its own backtrace
+    def raise_if_closed : Nil
+      if reason = close_reason
+        raise reason.dup
+      end
+    end
+
+    private def raise_closed : NoReturn
+      raise_if_closed
+      raise ClosedException.new("Connection closed")
     end
 
     # :nodoc:
     def with_lock(flush = true, & : self -> _)
       @write_lock.synchronize do
+        raise_if_closed
         yield self
-        if flush
-          @io.flush
-          # Buffered frames are not sent, so they must not stop a heartbeat
-          @wrote.set(true)
-        end
+        self.flush if flush
       end
+    end
+
+    # Call with @write_lock held
+    private def flush : Nil
+      @io.flush
+      # Buffered frames are not sent, so only a flush stops a heartbeat
+      @wrote.set(true)
+    rescue ex : IO::Error | OpenSSL::Error
+      write_failed(ex)
+    end
+
+    # Call with @write_lock held, a frame may be half written so the connection is lost
+    private def write_failed(ex : Exception) : NoReturn
+      reason = lost(ex)
+      @io.close rescue nil
+      raise reason.dup
     end
 
     @flush_pending = Atomic(Bool).new(false)
     # Not Channel(Nil), as its receive? returns nil for a signal too
     @flush_signal = ::Channel(Bool).new(1)
-    @flush_error : Exception?
 
     # :nodoc:
     def schedule_flush : Nil
@@ -305,15 +344,15 @@ class AMQP::Client
         # Cleared before flushing, so a write during the flush signals again
         @flush_pending.set(false)
         @write_lock.synchronize do
-          next if @closed
+          next if closed?
           @io.flush
           @wrote.set(true)
         end
       end
     rescue ex
-      return if @closed
-      @flush_error = ex
-      close_io # the read loop then reports @flush_error
+      return if closed?
+      lost(ex)
+      close_io # the read loop then reports the flush error
     end
 
     # Makes a write that waits on a full send buffer raise. It holds the
@@ -337,27 +376,25 @@ class AMQP::Client
     #
     # The *reason* might be logged by the server
     def close(reason = "", no_wait = false)
-      return if @closed
-      Log.debug { "Closing connection" }
-      write Frame::Connection::Close.new(200_u16, reason, 0_u16, 0_u16)
-      return if no_wait
-      while frame = @reply_frames.receive?
-        if frame.as?(Frame::Connection::CloseOk)
-          Log.debug { "Server confirmed close" }
-          return
+      by_client = ClosedException.new("Connection closed by client", client_initiated: true)
+      # Only the close that sets the reason goes on, another one cleans up otherwise
+      return unless close_with(by_client).same?(by_client)
+      begin
+        Log.debug { "Closing connection" }
+        write_close_frame Frame::Connection::Close.new(200_u16, reason, 0_u16, 0_u16)
+        return if no_wait
+        while frame = @reply_frames.receive?
+          if frame.as?(Frame::Connection::CloseOk)
+            Log.debug { "Server confirmed close" }
+            return
+          end
         end
+        Log.debug { "Server didn't confirm close" }
+      rescue IO::Error | OpenSSL::Error | Error
+        Log.info { "Socket already closed, can't send close frame" }
+      ensure
+        cleanup
       end
-      Log.debug { "Server didn't confirm close" }
-    rescue IO::Error
-      Log.info { "Socket already closed, can't send close frame" }
-    ensure
-      @closed = true
-      @flush_signal.close
-      @heartbeat_stop.close
-      @reply_frames.close
-      close_io
-      @channels.each_value &.cleanup
-      @channels.clear
     end
 
     # Connection negotiation
