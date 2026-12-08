@@ -8,6 +8,7 @@ authors:
 dependencies:
   amq-protocol:
     github: cloudamqp/amq-protocol.cr
+    version: ">= 1.4.0"
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba
